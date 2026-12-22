@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "yuri-c-m.iconify",
+  "name": "Iconify",
+  "version": "1.0.0",
+  "author": "yuri-c-m",
+  "description": "Draws Papercraft-style icons for apps that don't have one",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Service.qml"
+  },
+  "license": "MIT"
+}
