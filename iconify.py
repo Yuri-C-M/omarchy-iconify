@@ -5,7 +5,7 @@ Traces each app's own logo into an SVG template in the user's papercraft set, so
 Omarchy colours it with every theme. Hand-made icons are never overwritten.
 `iconify.py --remove` takes everything it made back out.
 """
-import configparser, fcntl, functools, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, time
+import configparser, fcntl, functools, hashlib, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HOME = Path.home()
@@ -15,6 +15,13 @@ BUILTIN = Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "icons/pa
 MARK = "<!-- made by yuri-c-m.iconify -->"
 KEY = "X-Iconify-Original"
 SIZE = 256
+# Limits on what a background scan will read or decode.
+MAX_LAUNCHER = 512 * 1024
+MAX_ARTWORK = 8 * 1024 * 1024
+MAX_PIXELS = 2048 * 2048
+MAX_MEMORY = 1024 * 1024 * 1024  # for the SVG renderer
+# What this plugin created or edited, with a hash of what it wrote.
+RECORD = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "iconify/launchers.json"
 # Editing launchers is opt-in: this file's existence is the consent.
 CONSENT = HOME / ".config/omarchy/iconify-edit-launchers"
 SKIPPED = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "iconify-skipped.json"
@@ -23,6 +30,67 @@ APP_DIRS = [DATA / "applications", Path("/usr/local/share/applications"), Path("
 ICON_ROOTS = [DATA / "icons", Path("/usr/local/share/icons"), Path("/usr/share/icons"),
               Path("/var/lib/flatpak/exports/share/icons"), DATA / "flatpak/exports/share/icons",
               Path("/usr/share/pixmaps")]
+
+
+def read_bounded(path, limit):
+    """A regular file's bytes, refusing anything larger than limit."""
+    # Non-blocking, so a pipe posing as a file cannot hang the scan.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"larger than {limit} bytes")
+    return data
+
+
+def write_atomic(path, data, mode=0o644, new=False):
+    """Replace path in one step. A symlink there is replaced, never written through.
+
+    With new=True the path must not exist yet.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".iconify-")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if new:
+            os.link(temporary, path)  # fails if something is already there
+        else:
+            os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def records():
+    try:
+        found = json.loads(read_bounded(RECORD, MAX_ARTWORK))
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_records(found):
+    write_atomic(RECORD, json.dumps(found, indent=1).encode(), 0o600)
+
+
+def editable(path):
+    """Only a plain file that really sits inside the user's launcher folder."""
+    folder = (DATA / "applications").resolve()
+    return not path.is_symlink() and path.is_file() and path.parent.resolve().is_relative_to(folder)
+
+
+def safe_name(icon):
+    """Icon names become filenames, so no separators or leading dots."""
+    return re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._+ -]{0,200}", icon) is not None
 
 
 def entries():
@@ -35,12 +103,14 @@ def entries():
             parser = configparser.RawConfigParser(strict=False, interpolation=None)
             parser.optionxform = str
             try:
-                parser.read(path, encoding="utf-8")
+                parser.read_string(read_bounded(path, MAX_LAUNCHER).decode("utf-8"))
                 entry = parser["Desktop Entry"]
             except Exception:
                 continue
-            if entry.get("NoDisplay") != "true" and entry.get("Hidden") != "true" and entry.get("Icon"):
-                yield path, entry
+            icon = entry.get("Icon")
+            if entry.get("NoDisplay") != "true" and entry.get("Hidden") != "true" and icon:
+                if icon.startswith("/") or safe_name(icon):
+                    yield path, entry
 
 
 @functools.cache
@@ -70,14 +140,22 @@ def source(icon):
     return Path(max(found)[2]) if found else None
 
 
+def limit_renderer():
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY, MAX_MEMORY))
+    resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
+
+
 def load(path):
     from PIL import Image
+    data = read_bounded(path, MAX_ARTWORK)
     if path.suffix == ".svg":
-        data = subprocess.run(["rsvg-convert", "-w", "512", "-h", "512", "-a", str(path)],
-                              capture_output=True, check=True, timeout=20).stdout
-        image = Image.open(io.BytesIO(data))
-    else:
-        image = Image.open(path)
+        data = subprocess.run(["rsvg-convert", "-w", "512", "-h", "512", "-a"], input=data,
+                              capture_output=True, check=True, timeout=20, preexec_fn=limit_renderer).stdout
+    image = Image.open(io.BytesIO(data), formats=["PNG", "JPEG", "WEBP"])
+    # The size comes from the header; check it before any pixels are decoded.
+    if image.width * image.height > MAX_PIXELS:
+        raise ValueError(f"image is {image.width}x{image.height}, too large")
     image = image.convert("RGBA")
     box = image.getchannel("A").point(lambda a: 255 if a > 40 else 0).getbbox()
     if not box:
@@ -190,7 +268,7 @@ def layers(image):
 def template(name, image):
     outline, base, parts = layers(image)
     edge = ' stroke="{{ icon_edge }}" stroke-width="2"' if base == "{{ icon_body }}" else ""
-    safe = name.replace("&", "and").replace("<", "").replace(">", "")
+    safe = "".join(c for c in name.replace("&", "and")[:200] if c.isprintable() and c not in "<>{}")
     body = "".join(f'      <path d="{d}" fill="{role}" fill-rule="evenodd"/>\n' for role, d in parts if d)
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
   {MARK}
@@ -211,39 +289,75 @@ def template(name, image):
 """
 
 
+def iconify_name(icon):
+    stem = re.sub(r"[^a-z0-9]+", "-", Path(icon).stem.lower()).strip("-")[:80]
+    return f"iconify-{stem}-{hashlib.sha1(icon.encode()).hexdigest()[:6]}"
+
+
 def rename(path, icon, image):
     """An entry naming a file can't be overridden by name, so give it one."""
-    name = "iconify-" + re.sub(r"[^a-z0-9]+", "-", Path(icon).stem.lower()).strip("-") + "-" + hashlib.sha1(icon.encode()).hexdigest()[:6]
-    # The original under the new name, for when the Original icon set is picked.
-    fallback = DATA / "icons/hicolor/256x256/apps" / f"{name}.png"
-    fallback.parent.mkdir(parents=True, exist_ok=True)
-    image.crop((2, 2, SIZE + 2, SIZE + 2)).save(fallback)
-    text = path.read_text(encoding="utf-8")
+    name = iconify_name(icon)
+    copy = not path.is_relative_to(DATA)
+    target = DATA / "applications" / path.name if copy else path
+    if not copy and not editable(path):
+        raise ValueError("launcher is a symlink or outside the launcher folder, left alone")
+    text = read_bounded(path, MAX_LAUNCHER).decode("utf-8")
     text = re.sub(r"(?m)^Icon=.*$", lambda _: f"Icon={name}\n{KEY}={icon}", text, count=1)
-    target = path if path.is_relative_to(DATA) else DATA / "applications" / path.name
-    if target != path:
+    if copy:
         text = text.replace("[Desktop Entry]", "[Desktop Entry]\nX-Iconify-Copy=true", 1)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding="utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.parent.resolve().is_relative_to((DATA / "applications").resolve()):
+            raise ValueError("launcher folder leads elsewhere")
+    # The original under the new name, for when the Original icon set is picked.
+    png = io.BytesIO()
+    image.crop((2, 2, SIZE + 2, SIZE + 2)).save(png, "PNG")
+    write_atomic(DATA / "icons/hicolor/256x256/apps" / f"{name}.png", png.getvalue())
+    data = text.encode("utf-8")
+    mode = 0o644 if copy else stat.S_IMODE(path.stat().st_mode)
+    write_atomic(target, data, mode, new=copy)
+    found = records()
+    found[str(target)] = {"sha256": digest(data), "copy": copy, "source": str(path), "icon": icon}
+    save_records(found)
     return name
 
 
+def restore(path, found):
+    """Undo one launcher. Only a copy we made and nobody changed is deleted."""
+    if not editable(path):
+        return
+    data = read_bounded(path, MAX_LAUNCHER)
+    record = found.get(str(path))
+    if record and record["copy"] and digest(data) == record["sha256"]:
+        path.unlink()
+        return
+    text = data.decode("utf-8")
+    original = re.search(rf"(?m)^{KEY}=(.*)$", text)
+    # The name is derived from the original, which shows we wrote this pair.
+    if not original or not re.search(rf"(?m)^Icon={re.escape(iconify_name(original.group(1)))}$", text):
+        return
+    text = re.sub(r"(?m)^Icon=.*$", lambda _: "Icon=" + original.group(1), text, count=1)
+    text = re.sub(rf"(?m)^({KEY}|X-Iconify-Copy)=.*\n?", "", text)
+    write_atomic(path, text.encode("utf-8"), stat.S_IMODE(path.stat().st_mode))
+
+
 def remove():
-    for path in (DATA / "applications").glob("*.desktop"):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        original = re.search(rf"(?m)^{KEY}=(.*)$", text)
-        if not original:
-            continue
-        if "X-Iconify-Copy=true" in text:
-            path.unlink()
-        else:
-            text = re.sub(r"(?m)^Icon=.*$", lambda _: "Icon=" + original.group(1), text, count=1)
-            path.write_text(re.sub(rf"(?m)^{KEY}=.*\n?", "", text), encoding="utf-8")
+    found = records()
+    for path in (DATA / "applications").glob("**/*.desktop"):
+        try:
+            restore(path, found)
+        except (OSError, ValueError) as error:
+            print(f"left alone: {path} ({error})")
+    RECORD.unlink(missing_ok=True)
     for path in SET.glob("*.svg.tpl"):
-        if MARK in path.read_text(encoding="utf-8"):
+        try:
+            lines = read_bounded(path, MAX_ARTWORK).decode("utf-8").splitlines()
+        except (OSError, ValueError):
+            continue
+        if len(lines) > 1 and lines[1].strip() == MARK:
             path.unlink()
     for path in (DATA / "icons/hicolor/256x256/apps").glob("iconify-*.png"):
-        path.unlink()
+        if re.fullmatch(r"iconify-[a-z0-9-]*-[0-9a-f]{6}\.png", path.name):
+            path.unlink()
 
 
 def publish(names):
@@ -282,11 +396,24 @@ def publish(names):
 
 
 def prune():
-    """Drop launcher copies whose app has since been uninstalled."""
-    for path in (DATA / "applications").glob("*.desktop"):
-        if "X-Iconify-Copy=true" in path.read_text(encoding="utf-8", errors="replace"):
-            if not any((folder / path.name).exists() for folder in APP_DIRS if not folder.is_relative_to(DATA)):
+    """Drop launcher copies whose app has since been uninstalled.
+
+    Only with consent, and only a file recorded as ours and unchanged since.
+    """
+    if not CONSENT.exists():
+        return
+    found = records()
+    gone = [key for key, record in found.items() if record["copy"] and not Path(record["source"]).exists()]
+    for key in gone:
+        path = Path(key)
+        try:
+            if editable(path) and digest(read_bounded(path, MAX_LAUNCHER)) == found[key]["sha256"]:
                 path.unlink()
+        except (OSError, ValueError):
+            pass
+        del found[key]
+    if gone:
+        save_records(found)
 
 
 def main():
@@ -299,7 +426,7 @@ def main():
     prune()
     have = {p.name.split(".svg")[0] for folder in (BUILTIN, SET) for p in folder.glob("*.svg*")}
     try:
-        skipped = json.loads(SKIPPED.read_text())
+        skipped = json.loads(read_bounded(SKIPPED, MAX_ARTWORK))
     except (OSError, ValueError):
         skipped = {}
     made, names, failed, done, still = [], [], [], set(), {}
@@ -323,7 +450,7 @@ def main():
                 continue
             name = rename(path, icon, image) if icon.startswith("/") else icon
             if name not in have:
-                (SET / f"{name}.svg.tpl").write_text(template(entry.get("Name", name), image), encoding="utf-8")
+                write_atomic(SET / f"{name}.svg.tpl", template(entry.get("Name", name), image).encode("utf-8"))
                 made.append(entry.get("Name", name))
                 names.append(name)
             if not icon.startswith("/"):
@@ -331,8 +458,7 @@ def main():
         except Exception as error:
             failed.append(f"{entry.get('Name', path.stem)} ({error})")
     if still != skipped:
-        SKIPPED.parent.mkdir(parents=True, exist_ok=True)
-        SKIPPED.write_text(json.dumps(still))
+        write_atomic(SKIPPED, json.dumps(still).encode())
     if made:
         publish(names)
         print(f"drew {len(made)}: {', '.join(made)}")
@@ -340,4 +466,5 @@ def main():
         print(f"no usable artwork: {', '.join(failed)}")
 
 
-main()
+if __name__ == "__main__":
+    main()

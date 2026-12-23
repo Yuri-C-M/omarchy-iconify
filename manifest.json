@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "yuri-c-m.iconify",
   "name": "Iconify",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "yuri-c-m",
   "description": "Draws Papercraft-style icons for apps that don't have one",
   "kinds": [

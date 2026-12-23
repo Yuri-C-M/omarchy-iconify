@@ -28,6 +28,13 @@ Waydroid apps and some others can only get an icon if their launcher is edited. 
 
     touch ~/.config/omarchy/iconify-edit-launchers
 
+## Safety limits
+
+- Launchers over 512 KiB, artwork over 8 MiB and images over 2048x2048 pixels are skipped.
+- Launchers that are symlinks are never edited. Writes are atomic.
+- Automatic cleanup needs the opt-in above, and deletes only a copy recorded in
+  `~/.local/state/iconify/launchers.json` that has not been changed since.
+
 ## Remove
 
     omarchy plugin disable yuri-c-m.iconify
