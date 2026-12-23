@@ -5,7 +5,7 @@ Traces each app's own logo into an SVG template in the user's papercraft set, so
 Omarchy colours it with every theme. Hand-made icons are never overwritten.
 `iconify.py --remove` takes everything it made back out.
 """
-import configparser, fcntl, functools, hashlib, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time
+import configparser, fcntl, functools, hashlib, heapq, io, json, os, re, shutil, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HOME = Path.home()
@@ -19,6 +19,9 @@ SIZE = 256
 MAX_LAUNCHER = 512 * 1024
 MAX_ARTWORK = 8 * 1024 * 1024
 MAX_PIXELS = 2048 * 2048
+MAX_LAUNCHERS = 4000  # per scan, across all folders
+MAX_ICON_FILES = 200_000
+MAX_NAME = 200
 MAX_MEMORY = 1024 * 1024 * 1024  # for the SVG renderer
 # What this plugin created or edited, with a hash of what it wrote.
 RECORD = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "iconify/launchers.json"
@@ -93,35 +96,56 @@ def safe_name(icon):
     return re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._+ -]{0,200}", icon) is not None
 
 
-def entries():
+def launcher_paths():
+    """Up to MAX_LAUNCHERS launcher paths, the user's folder first."""
     seen = set()
     for folder in APP_DIRS:
-        for path in sorted(folder.glob("**/*.desktop")):
-            if path.name in seen:
-                continue
-            seen.add(path.name)
-            parser = configparser.RawConfigParser(strict=False, interpolation=None)
-            parser.optionxform = str
-            try:
-                parser.read_string(read_bounded(path, MAX_LAUNCHER).decode("utf-8"))
-                entry = parser["Desktop Entry"]
-            except Exception:
-                continue
-            icon = entry.get("Icon")
-            if entry.get("NoDisplay") != "true" and entry.get("Hidden") != "true" and icon:
-                if icon.startswith("/") or safe_name(icon):
-                    yield path, entry
+        # Keeps only as many paths as there is room for, however many exist.
+        fresh = (path for path in folder.glob("**/*.desktop") if path.name not in seen)
+        for path in heapq.nsmallest(MAX_LAUNCHERS - len(seen), fresh):
+            if path.name not in seen:
+                seen.add(path.name)
+                yield path
+        if len(seen) >= MAX_LAUNCHERS:
+            print(f"more than {MAX_LAUNCHERS} launchers, skipping the rest", file=sys.stderr)
+            return
+
+
+def read_entry(path):
+    """(icon, name) of a visible app, or None. The parsed file is not kept."""
+    parser = configparser.RawConfigParser(strict=False, interpolation=None)
+    parser.optionxform = str
+    try:
+        parser.read_string(read_bounded(path, MAX_LAUNCHER).decode("utf-8"))
+        entry = parser["Desktop Entry"]
+    except Exception:
+        return None
+    icon = entry.get("Icon")
+    if entry.get("NoDisplay") == "true" or entry.get("Hidden") == "true" or not icon:
+        return None
+    if len(icon) > 4096 or not (icon.startswith("/") or safe_name(icon)):
+        return None
+    return icon, entry.get("Name", path.stem)[:MAX_NAME]
+
+
+def entries():
+    """One launcher at a time: (path, icon, name)."""
+    for path in launcher_paths():
+        found = read_entry(path)
+        if found:
+            yield (path, *found)
 
 
 @functools.cache
 def artwork():
     """Every icon file by name, from one walk of the icon folders."""
-    index = {}
+    index, count = {}, 0
     for rank, root in enumerate(ICON_ROOTS):
         for folder, _, files in os.walk(root):
             for file in files:
                 name, _, ext = file.rpartition(".")
-                if ext in ("svg", "png"):
+                if ext in ("svg", "png") and count < MAX_ICON_FILES:
+                    count += 1
                     index.setdefault(name, []).append((rank, ext, os.path.join(folder, file)))
     return index
 
@@ -430,8 +454,7 @@ def main():
     except (OSError, ValueError):
         skipped = {}
     made, names, failed, done, still = [], [], [], set(), {}
-    for path, entry in list(entries()):
-        icon = entry["Icon"]
+    for path, icon, title in entries():
         if icon in have or icon in done:
             # A second entry sharing a file icon still needs pointing at it.
             continue
@@ -443,20 +466,20 @@ def main():
             art = source(icon)
             image = load(art) if art else None
             if image is None:
-                failed.append(entry.get("Name", path.stem))
+                failed.append(title)
                 still[str(path)] = [icon, stamp]
                 continue
             if icon.startswith("/") and not CONSENT.exists():
                 continue
             name = rename(path, icon, image) if icon.startswith("/") else icon
             if name not in have:
-                write_atomic(SET / f"{name}.svg.tpl", template(entry.get("Name", name), image).encode("utf-8"))
-                made.append(entry.get("Name", name))
+                write_atomic(SET / f"{name}.svg.tpl", template(title, image).encode("utf-8"))
+                made.append(title)
                 names.append(name)
             if not icon.startswith("/"):
                 done.add(icon)
         except Exception as error:
-            failed.append(f"{entry.get('Name', path.stem)} ({error})")
+            failed.append(f"{title} ({str(error)[:MAX_NAME]})")
     if still != skipped:
         write_atomic(SKIPPED, json.dumps(still).encode())
     if made:

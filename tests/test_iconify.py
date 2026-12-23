@@ -65,6 +65,23 @@ class Safety(unittest.TestCase):
         self.launcher(self.user, icon="../../evil")
         self.assertEqual(list(self.app.entries()), [])
 
+    def test_launchers_are_read_one_at_a_time(self):
+        for number in range(5):
+            self.launcher(self.user, f"{number}.desktop")
+        reads, real = [], self.app.read_bounded
+        self.app.read_bounded = lambda path, limit: reads.append(path) or real(path, limit)
+        scan = self.app.entries()
+        next(scan)
+        self.assertEqual(len(reads), 1)
+
+    def test_launcher_count_is_capped(self):
+        self.app.MAX_LAUNCHERS = 3
+        for number in range(5):
+            self.launcher(self.user, f"u{number}.desktop")
+            self.launcher(self.system, f"s{number}.desktop")
+        found = [path.name for path, _, _ in self.app.entries()]
+        self.assertEqual(found, ["u0.desktop", "u1.desktop", "u2.desktop"])
+
     def test_symlinked_launcher_is_never_written(self):
         outside = self.launcher(self.root, "outside.desktop")
         before = outside.read_text()
